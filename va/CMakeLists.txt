@@ -29,6 +29,10 @@ if(RELEASEBUILD)
     add_definitions(-DRELEASEBUILD)
 endif()
 
+if(INTEGRITY_TEST_FAST)
+    add_definitions(-DINTEGRITY_TEST_FAST)   # TEST ONLY - short timer + log
+endif()
+
 option(FILE_SUPPORT "File Supprt" ON)
 option(HAS_GUI "Has GUI" ON)
 option(HAS_MIDI "Has MIDI" ON)

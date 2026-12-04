@@ -1654,11 +1654,20 @@ static constexpr auto GOLDEN_CERT = tsl::security::make_secure<32>({ 0xED, 0x4E,
     0x3C, 0x84, 0xB3, 0x89, 0x86, 0xD7, 0x54, 0xD4,
     0x85, 0xB9, 0x05, 0xD3, 0xDD, 0x1E, 0x51, 0x5F });
 #elif defined(__ANDROID__)
+// Two Android identities are legitimate: local/staging builds are signed
+// with the staging key, while the Play build is re-signed by Google Play App
+// Signing with its own app signing key. The upload key never reaches a
+// device. Either match passes; only a third certificate arms the degrade.
 static constexpr auto GOLDEN_CERT = tsl::security::make_secure<32>({
     0x4f, 0xc6, 0x69, 0xb4, 0xe7, 0xe4, 0x52, 0xb3,
     0x8e, 0xb2, 0x10, 0x7f, 0xda, 0x1a, 0x33, 0x1c,
     0xf3, 0x79, 0xf0, 0x64, 0x1a, 0x48, 0x06, 0x6a,
     0x30, 0x14, 0xbf, 0x66, 0x17, 0x6c, 0x93, 0x93 });
+static constexpr auto GOLDEN_CERT_ANDROID_PLAY = tsl::security::make_secure<32>({
+    0xeb, 0x37, 0x52, 0xc5, 0xd0, 0xe3, 0x31, 0x3d,
+    0x15, 0x49, 0xe9, 0x4f, 0x0f, 0x61, 0x54, 0x7e,
+    0xf9, 0xba, 0x1d, 0xf7, 0x37, 0x70, 0xe0, 0x45,
+    0xa5, 0xc0, 0xbb, 0x3b, 0x2a, 0x44, 0x88, 0xa5 });
 #endif
 
 static void startIntegrityThread(tsl::AppState* _appState) {
@@ -1666,7 +1675,11 @@ static void startIntegrityThread(tsl::AppState* _appState) {
         std::random_device rd;
         std::mt19937 gen(rd());
         std::uniform_int_distribution<int> dist(240, 480);
+#ifdef INTEGRITY_TEST_FAST
+        _STATE->waitNotify.wait_for_signal(6 * 1000);   // TEST: short timer
+#else
         _STATE->waitNotify.wait_for_signal(dist(gen) * 1000);
+#endif
         if (_STATE->destroyRequested.load()) return;
         uint8_t computed[32];
 #if defined(_WIN32)
@@ -1678,6 +1691,21 @@ static void startIntegrityThread(tsl::AppState* _appState) {
         uint8_t stack_hash[32];
         GOLDEN_CERT.reveal(stack_hash);
         auto deg = tsl::security::getDegradation(computed, stack_hash);
+#if defined(__ANDROID__)
+        // The Play build is signed by Google Play App Signing, not by the
+        // staging key local builds use. Accept either.
+        if (deg != 0.0f) {
+            uint8_t play_hash[32];
+            GOLDEN_CERT_ANDROID_PLAY.reveal(play_hash);
+            deg = tsl::security::getDegradation(computed, play_hash);
+            memset(play_hash, 0, 32);
+        }
+#endif
+#ifdef INTEGRITY_TEST_FAST
+        LOGE("INTEGRITY deg=%.6f arm=%d cert=%02x%02x%02x%02x golden=%02x%02x%02x%02x",
+             deg, deg != 0 ? 1 : 0, computed[0], computed[1], computed[2], computed[3],
+             stack_hash[0], stack_hash[1], stack_hash[2], stack_hash[3]);
+#endif
         memset(computed, 0, 32);
         memset(stack_hash, 0, 32);
         if (deg != 0)
