@@ -20,11 +20,14 @@ import com.android.billingclient.api.QueryPurchasesParams;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
+import android.util.Log;
+
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
@@ -67,6 +70,23 @@ public class BillingManager implements PurchasesUpdatedListener {
     private int mConnectionRetryCount = 0;
 
     private static final String key = "pocketanalog";
+
+    private static final String TAG = "BillingManager";
+
+    /**
+     * True between startConnection() and its setup callback.
+     */
+    private boolean mIsConnecting;
+
+    /**
+     * Requests (a query, a purchase flow) waiting for the connection to come up.
+     * They used to call startConnection() again, racing the connection already
+     * in flight; both callbacks could then disagree and the second answer --
+     * often the empty one -- was the one acted on.
+     */
+    private final List<Runnable> mPendingRequests = new ArrayList<>();
+
+    private boolean mDestroyed;
 
     /**
      * Listener to the updates that happen when purchases list was updated or consumption of the
@@ -191,6 +211,13 @@ public class BillingManager implements PurchasesUpdatedListener {
             }
         } else {
             mBillingUpdatesListener.onBillingError(result);
+            // Local state missed an owned item (an earlier query failed, or a
+            // purchase was made elsewhere). Ask Play instead of leaving the
+            // purchase unrecognized.
+            if (result.getResponseCode() == BillingClient.BillingResponseCode.ITEM_ALREADY_OWNED
+                    && !mDestroyed) {
+                queryPurchases();
+            }
         }
 
         // Notify listeners
@@ -203,6 +230,9 @@ public class BillingManager implements PurchasesUpdatedListener {
      */
     private void handlePurchase(Purchase purchase) {
         if (!verifyValidSignature(purchase.getOriginalJson(), purchase.getSignature())) {
+            // Silent drops here are indistinguishable from "never bought".
+            // Log the products only -- never the token or the signature.
+            Log.w(TAG, "Ignoring purchase with invalid signature: " + purchase.getProducts());
             return;
         }
 
@@ -251,6 +281,17 @@ public class BillingManager implements PurchasesUpdatedListener {
      * Query purchases for both in-app purchases and subscriptions
      */
     public void queryPurchases() {
+        synchronized (this) {
+            if (mDestroyed) return;
+            if (!mIsServiceConnected) {
+                // A new explicit ask is a good moment for a fresh connection
+                // attempt (e.g. the user came back to the app after Play was
+                // unreachable). connect() coalesces while one is in flight.
+                mConnectionRetryCount = 0;
+                connect();
+                return;
+            }
+        }
         queryInAppPurchases();
         querySubscriptions();
     }
@@ -270,8 +311,12 @@ public class BillingManager implements PurchasesUpdatedListener {
                         for (Purchase purchase : purchases) {
                             handlePurchase(purchase);
                         }
+                        Log.i(TAG, "INAPP query OK: " + purchases.size()
+                                + " purchase(s), " + mPurchases.size() + " verified");
                         mBillingUpdatesListener.onPurchasesUpdated(new ArrayList<>(mPurchases), true);
                     } else {
+                        Log.w(TAG, "INAPP query failed: " + billingResult.getResponseCode()
+                                + " " + billingResult.getDebugMessage());
                         mBillingUpdatesListener.onBillingError(billingResult);
                     }
                 }
@@ -370,8 +415,13 @@ public class BillingManager implements PurchasesUpdatedListener {
     /**
      * Clear the resources
      */
-    public void destroy() {
-        if (mBillingClient != null && mBillingClient.isReady()) {
+    public synchronized void destroy() {
+        mDestroyed = true;
+        mIsConnecting = false;
+        mIsServiceConnected = false;
+        mPendingRequests.clear();
+
+        if (mBillingClient != null) {
             mBillingClient.endConnection();
             mBillingClient = null;
         }
@@ -467,63 +517,121 @@ public class BillingManager implements PurchasesUpdatedListener {
         startServiceConnection(null);
     }
 
-    private void startServiceConnection(@Nullable final Runnable executeOnSuccess) {
+    private synchronized void startServiceConnection(@Nullable final Runnable executeOnSuccess) {
+        if (executeOnSuccess != null)
+            mPendingRequests.add(executeOnSuccess);
+        connect();
+    }
+
+    private synchronized void connect() {
+        if (mDestroyed) return;
+
         if (mBillingClient == null) {
-            initializeBillingClient();
+            initializeBillingClient();   // builds the client and calls connect() again
             return;
         }
 
+        // There is already a connection, or one on its way. Starting another
+        // one here used to race it; whichever callback came second won, and
+        // an empty answer from the losing query could drop a real purchase.
+        if (mIsConnecting) return;
+        if (mIsServiceConnected) {
+            if (mBillingClient.isReady()) {
+                runPendingRequests();
+                return;
+            }
+            // The flag outlived the connection; reconnect rather than run a
+            // request against a client Play no longer answers.
+            mIsServiceConnected = false;
+        }
+
+        mIsConnecting = true;
         mBillingClient.startConnection(new BillingClientStateListener() {
             @Override
             public void onBillingSetupFinished(@NotNull BillingResult billingResult) {
-                mBillingClientResponseCode = billingResult.getResponseCode();
-
-                if (mBillingClientResponseCode == BillingClient.BillingResponseCode.OK) {
-                    mIsServiceConnected = true;
-                    mConnectionRetryCount = 0; // Reset retry count on successful connection
-
-                    // Query existing purchases after successful connection
-                    queryPurchases();
-
-                    mBillingUpdatesListener.onBillingClientSetupFinished();
-
-                    if (executeOnSuccess != null) {
-                        executeOnSuccess.run();
+                final boolean connected;
+                synchronized (BillingManager.this) {
+                    mIsConnecting = false;
+                    mBillingClientResponseCode = billingResult.getResponseCode();
+                    connected = mBillingClientResponseCode == BillingClient.BillingResponseCode.OK;
+                    if (connected) {
+                        mIsServiceConnected = true;
+                        mConnectionRetryCount = 0; // Reset retry count on successful connection
                     }
-                } else {
-                    mBillingUpdatesListener.onBillingError(billingResult);
                 }
+
+                if (!connected) {
+                    Log.w(TAG, "Billing setup failed: " + billingResult.getResponseCode()
+                            + " " + billingResult.getDebugMessage());
+                    // Release the UI path now (the native handshake waits on
+                    // this), but keep trying: Play often needs a moment after
+                    // a cold start, and a purchase that lands on a retry must
+                    // still be recognized.
+                    mBillingUpdatesListener.onBillingError(billingResult);
+                    retryConnection();
+                    return;
+                }
+
+                // Query existing purchases after successful connection. This is
+                // the canonical launch query; an explicit query that was queued
+                // while connecting adds one more, which is harmless.
+                queryPurchases();
+                runPendingRequests();
+
+                mBillingUpdatesListener.onBillingClientSetupFinished();
             }
 
             @Override
             public void onBillingServiceDisconnected() {
-                mIsServiceConnected = false;
-
-                // Implement retry policy
-                if (mConnectionRetryCount < MAX_RETRY_ATTEMPTS) {
-                    mConnectionRetryCount++;
-
-                    mExecutorService.schedule(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (mActivity != null && !mActivity.isFinishing()) {
-                                startServiceConnection(executeOnSuccess);
-                            }
-                        }
-                    }, RETRY_DELAY_MS * mConnectionRetryCount, TimeUnit.MILLISECONDS);
-                } else {
-                    // Max retries reached, notify error
-                    BillingResult errorResult = BillingResult.newBuilder()
-                            .setResponseCode(BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE)
-                            .setDebugMessage("Failed to connect after " + MAX_RETRY_ATTEMPTS + " attempts")
-                            .build();
-                    mBillingUpdatesListener.onBillingError(errorResult);
+                synchronized (BillingManager.this) {
+                    mIsServiceConnected = false;
+                    mIsConnecting = false;
                 }
+                retryConnection();
             }
         });
     }
 
+    private synchronized void runPendingRequests() {
+        if (mPendingRequests.isEmpty()) return;
+        List<Runnable> pending = new ArrayList<>(mPendingRequests);
+        mPendingRequests.clear();
+        for (Runnable request : pending)
+            request.run();
+    }
+
+    private void retryConnection() {
+        if (mExecutorService == null || mExecutorService.isShutdown()) return;
+
+        final int attempt;
+        synchronized (this) {
+            if (mConnectionRetryCount >= MAX_RETRY_ATTEMPTS) {
+                // Max retries reached, notify error
+                BillingResult errorResult = BillingResult.newBuilder()
+                        .setResponseCode(BillingClient.BillingResponseCode.SERVICE_UNAVAILABLE)
+                        .setDebugMessage("Failed to connect after " + MAX_RETRY_ATTEMPTS + " attempts")
+                        .build();
+                mBillingUpdatesListener.onBillingError(errorResult);
+                return;
+            }
+            attempt = ++mConnectionRetryCount;
+        }
+
+        try {
+            mExecutorService.schedule(new Runnable() {
+                @Override
+                public void run() {
+                    if (mActivity != null && !mActivity.isFinishing())
+                        connect();
+                }
+            }, RETRY_DELAY_MS * attempt, TimeUnit.MILLISECONDS);
+        } catch (RejectedExecutionException ignored) {
+            // Manager was destroyed while a retry was being scheduled.
+        }
+    }
+
     private void executeServiceRequest(final Runnable runnable) {
+        if (mDestroyed) return;
         if (mIsServiceConnected && mBillingClient != null && mBillingClient.isReady()) {
             runnable.run();
         } else {

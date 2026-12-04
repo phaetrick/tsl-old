@@ -129,6 +129,24 @@ public class InAppPurchases extends AppCompatActivity implements View.OnClickLis
 
     @Override
     public void onPurchasesUpdated(List<Purchase> purchaseList, boolean fromQuery) {
+        final boolean wasOpen = MainActivity.isOpen();
+        boolean owned = false;
+        Purchase pending = null;
+        for (Purchase purchase : purchaseList) {
+            if (!purchase.getProducts().contains(PRODUCT_ID.toLowerCase(Locale.ROOT)))
+                continue;
+            if (purchase.getPurchaseState() == Purchase.PurchaseState.PURCHASED)
+                owned = true;
+            else if (purchase.getPurchaseState() == Purchase.PurchaseState.PENDING)
+                pending = purchase;
+        }
+
+        // A purchase verified by this listener is a purchase, no matter which
+        // activity saw it. Persist and latch it before the restart dialog, so
+        // the next launch recognizes it even if its Play query does not answer.
+        if (owned)
+            MainActivity.notePurchaseOwned(this);
+
         if (productDetails == null) {
             QueryProductDetailsParams params = QueryProductDetailsParams.newBuilder()
                     .setProductList(ImmutableList.of(QueryProductDetailsParams.Product.newBuilder()
@@ -158,48 +176,38 @@ public class InAppPurchases extends AppCompatActivity implements View.OnClickLis
                 }
             });
         }
-        if (purchaseFlowInitiated && !MainActivity.isOpen()) {
-            for (Purchase purchase : purchaseList) {
-                if (purchase.getProducts().contains(PRODUCT_ID.toLowerCase(Locale.ROOT))) {
-                    if (purchase.getPurchaseState() == Purchase.PurchaseState.PURCHASED) {
-                        if (!isFinishing())
-                            new AlertDialog.Builder(this, R.style.MyAlertdialogtheme)
-                                    .setCancelable(false)
-                                    .setMessage("Thank you! Restart to unlock the full version.")
-                                    .setPositiveButton("Restart", (dialog, which) -> {
-                                        PackageManager packageManager = getPackageManager();
-                                        Intent intent = packageManager.getLaunchIntentForPackage(getPackageName());
-                                        if (intent != null) {
-                                            ComponentName componentName = intent.getComponent();
-                                            Intent mainIntent = Intent.makeRestartActivityTask(componentName);
-                                            startActivity(mainIntent);
-                                            finish();
-                                            System.exit(0);
-                                        }
-                                    })
-                                    .show();
-                    } else if (purchase.getPurchaseState() == Purchase.PurchaseState.PENDING) {
-                        if (isFinishing())
-                            return;
-                        new AlertDialog.Builder(this, R.style.MyAlertdialogtheme)
-                                .setMessage("Purchase pending. Once it completes, restart Voltaic.")
-                                .setPositiveButton("Restart", (dialog, which) -> {
-                                    PackageManager packageManager = getPackageManager();
-                                    Intent intent = packageManager.getLaunchIntentForPackage(getPackageName());
-                                    if (intent != null) {
-                                        ComponentName componentName = intent.getComponent();
-                                        Intent mainIntent = Intent.makeRestartActivityTask(componentName);
-                                        startActivity(mainIntent);
-                                        finish();
-                                        System.exit(0);
-                                    }
-                                })
-                                .setNegativeButton("Cancel", (dialog, i) -> dialog.dismiss())
-                                .show();
-                    }
-                    return;
-                }
-            }
+
+        // wasOpen, not isOpen: the purchase seen above may have just latched
+        // the grant, and the restart notice must still be shown.
+        if (!purchaseFlowInitiated || wasOpen)
+            return;
+
+        if (owned) {
+            if (isFinishing()) return;
+            new AlertDialog.Builder(this, R.style.MyAlertdialogtheme)
+                    .setCancelable(false)
+                    .setMessage("Thank you! Restart to unlock the full version.")
+                    .setPositiveButton("Restart", (dialog, which) -> restartApp())
+                    .show();
+        } else if (pending != null) {
+            if (isFinishing()) return;
+            new AlertDialog.Builder(this, R.style.MyAlertdialogtheme)
+                    .setMessage("Purchase pending. Once it completes, restart Voltaic.")
+                    .setPositiveButton("Restart", (dialog, which) -> restartApp())
+                    .setNegativeButton("Cancel", (dialog, i) -> dialog.dismiss())
+                    .show();
+        }
+    }
+
+    private void restartApp() {
+        PackageManager packageManager = getPackageManager();
+        Intent intent = packageManager.getLaunchIntentForPackage(getPackageName());
+        if (intent != null) {
+            ComponentName componentName = intent.getComponent();
+            Intent mainIntent = Intent.makeRestartActivityTask(componentName);
+            startActivity(mainIntent);
+            finish();
+            System.exit(0);
         }
     }
 

@@ -158,6 +158,14 @@ final static String TAG = "MainActivity";
             TrialGate.refresh(this);
             TrialGate.start(this);   // no-op until Play has confirmed not-owned
         }
+        // A purchase can complete where this process last looked for it: a
+        // pending order finishing, a purchase restored on another device, or
+        // simply a launch query that Play had no answer for yet. Ask again every
+        // time the app comes forward so a real purchase is recognized without
+        // needing a full restart.
+        if (billingManager == null)
+            billingManager = new BillingManager(this, this);
+        billingManager.queryPurchases();
     }
 
     void setScreenOnFlag(boolean set) {
@@ -1572,6 +1580,18 @@ final static String TAG = "MainActivity";
             Activities.setDefaultsString(ENTITLE_PREF, owned ? entitleToken(c) : "", c);
     }
 
+    /**
+     * A billing listener verified a PURCHASED result for PRODUCT_ID. Latch the
+     * grant for this process, persist it, and tell native right away -- so the
+     * restart that follows a purchase recognizes it even if Play cannot answer
+     * at startup.
+     */
+    static void notePurchaseOwned(Context c) {
+        iabset(true);
+        cacheEntitlement(c, true);
+        MyApplication.guiSetup(true, 0, 0);
+    }
+
     private static boolean cachedEntitlement(Context c) {
         return c != null && entitleToken(c).equals(Activities.getDefaultsString(ENTITLE_PREF, "", c));
     }
@@ -1638,6 +1658,10 @@ final static String TAG = "MainActivity";
     }
     private BillingManager billingManager;
 
+    // onResume now re-queries Play each time the app comes forward; a slow
+    // payment must not re-show the same notice on every one of those.
+    private static boolean pendingPurchaseDialogShown = false;
+
     @Override
     public void onBillingClientSetupFinished() {
         if (billingManager != null && billingManager.getBillingClientResponseCode() != BillingClient.BillingResponseCode.OK) {
@@ -1656,7 +1680,9 @@ final static String TAG = "MainActivity";
                     }
                     iabset(true);
                     owned = true;
-                } else if (purchase.getPurchaseState() == Purchase.PurchaseState.PENDING && !isFinishing()) {
+                } else if (purchase.getPurchaseState() == Purchase.PurchaseState.PENDING
+                        && !isFinishing() && !pendingPurchaseDialogShown) {
+                    pendingPurchaseDialogShown = true;
                     new AlertDialog.Builder(this, R.style.MyAlertdialogtheme)
                             .setMessage("Purchase pending. Once it completes, restart Voltaic.")
                             .setPositiveButton("Restart",
